@@ -1,118 +1,157 @@
 #!/bin/bash
-# ===================================================================================================
-# PURPOSE:
-#   This script installs Microsoft SQL Server CLI tools (sqlcmd),
-#   executes multiple SQL scripts against a target SQL Server instance,
-#   and deploys Adminer (a lightweight web-based database client) under Apache2.
-# ===================================================================================================
+# ==============================================================================
+# adminer.sh.template - first boot of the Adminer VM (Ubuntu 26.04)
+#
+# Installs Microsoft's ODBC driver and sqlcmd, loads the Pagila sample
+# database into Cloud SQL, then serves Adminer under Apache. Terraform fills
+# in the DB* values; validate.sh looks for the last line of the log
+# ("startup complete") before it runs its checks.
+# ==============================================================================
 
-# ===========================
-# INSTALL SQL SERVER CLI TOOLS
-# ===========================
+set -euo pipefail
 
-# Download Microsoft's public signing key and save it in the system's trusted keyring directory.
-# This ensures that packages downloaded from Microsoft repositories can be verified for authenticity.
-curl https://packages.microsoft.com/keys/microsoft.asc | sudo tee /etc/apt/trusted.gpg.d/microsoft.asc > /dev/null
+# Google runs this script on every boot; only the first has work to do.
+DONE=/var/lib/adminer-setup.done
+[ -f "$DONE" ] && exit 0
 
-# Add Microsoft's Ubuntu package repository for SQL Server tools to the system's sources list.
-# This makes 'mssql-tools' available for installation via apt.
-echo "deb [arch=amd64] https://packages.microsoft.com/ubuntu/22.04/prod jammy main" | sudo tee /etc/apt/sources.list.d/mssql-release.list
+exec > >(tee -a /var/log/adminer-setup.log) 2>&1
+export DEBIAN_FRONTEND=noninteractive
 
-# Update the list of available packages to include the newly added Microsoft repository.
-sudo apt-get update -y
+# Pinned so a rebuild gives the same Adminer the video shows.
+ADMINER_SHA="e6f63da8f139c808f6b6e9c5d34cf45e33153706"
+SQLCMD=/opt/mssql-tools18/bin/sqlcmd
 
-# Install 'mssql-tools' (contains sqlcmd, bcp) and 'unixodbc-dev' (ODBC driver dependencies).
-# 'ACCEPT_EULA=Y' automatically accepts Microsoft's license terms to avoid interactive prompts.
-sudo ACCEPT_EULA=Y apt-get install -y mssql-tools unixodbc-dev > /tmp/mssql-tools.log
+# Ubuntu's own updater can hold the apt lock during first boot.
+echo 'DPkg::Lock::Timeout "300";' > /etc/apt/apt.conf.d/99-lock-wait
 
-# Extend PATH to include the directory where sqlcmd and bcp are installed.
-# This allows these commands to be run from any location in the shell session.
-export PATH="$PATH:/opt/mssql-tools/bin"
+# The image takes packages from Google's local mirror but security updates
+# from security.ubuntu.com, which can stall the boot. Use the mirror for both.
+SOURCES=/etc/apt/sources.list.d/ubuntu.sources
+MIRROR=$(grep -m1 -o 'http://[a-z0-9-]*\.gce\.archive\.ubuntu\.com' \
+  "$SOURCES" || true)
+if [ -n "$MIRROR" ]; then
+  sed -i "s#http://security.ubuntu.com#$MIRROR#g" "$SOURCES"
+fi
 
-# ===========================
-# EXPORT DATABASE CREDENTIALS
-# ===========================
-# These environment variables are expected to already be set externally.
-# Re-exporting them ensures they are available to subsequent commands.
-#   DBUSER     = SQL Server username
-#   DBPASSWORD = SQL Server password
-#   DBENDPOINT = SQL Server host or IP with optional port (e.g., "10.0.0.3" or "10.0.0.3,1433")
-export DBUSER="${DBUSER}"
-export DBPASSWORD="${DBPASSWORD}"
-export DBENDPOINT="${DBENDPOINT}"
+# ==============================================================================
+# MICROSOFT ODBC DRIVER 18 AND SQLCMD
+# ==============================================================================
 
-# ===========================
-# EXECUTE SQL FILES IN ORDER
-# ===========================
-# Each sqlcmd call:
-#   -S : Server hostname or IP address.
-#   -U : SQL Server username.
-#   -P : SQL Server password.
-#   -i : Input SQL script file.
-# Output from each run is redirected to a separate log file under /tmp for troubleshooting.
+# Microsoft signs its 26.04 repo with the 2025 key, not microsoft.asc.
+curl -fsSL https://packages.microsoft.com/keys/microsoft-2025.asc \
+  | gpg --dearmor --yes -o /usr/share/keyrings/microsoft-prod.gpg
+echo "deb [arch=amd64 signed-by=/usr/share/keyrings/microsoft-prod.gpg]" \
+  "https://packages.microsoft.com/ubuntu/26.04/prod resolute main" \
+  > /etc/apt/sources.list.d/mssql-release.list
 
-cd /tmp
-git clone https://github.com/mamonaco1973/pagila-sqlserver.git
-cd pagila-sqlserver
+apt-get update -y
+ACCEPT_EULA=Y apt-get install -y msodbcsql18 mssql-tools18 unixodbc-dev
 
-sqlcmd -S "$DBENDPOINT" -U "$DBUSER" -P "$DBPASSWORD" -i "1.pagila-create-db.sql"   > /tmp/1.pagila-create-db.sql.log 2> /tmp/1.pagila-create-db.sql.error
-sqlcmd -S "$DBENDPOINT" -U "$DBUSER" -P "$DBPASSWORD" -d pagila -i "2.pagila-tables.sql"      > /tmp/2.pagila-tables.sql.log 2> /tmp/2.pagila-tables.sql.error
-sqlcmd -S "$DBENDPOINT" -U "$DBUSER" -P "$DBPASSWORD" -d pagila -i "3.pagila-data.sql"        > /tmp/3.pagila-data.sql.log 2> /tmp/3.pagila-data.sql.error
-sqlcmd -S "$DBENDPOINT" -U "$DBUSER" -P "$DBPASSWORD" -d pagila -i "4.pagila-schema.sql"      > /tmp/4.pagila-schema.sql.log 2> /tmp/4.pagila-schema.sql.error
+# ==============================================================================
+# TRUST THE CLOUD SQL CERTIFICATE AUTHORITY
+# ==============================================================================
+# ODBC Driver 18 encrypts by default and checks the server certificate
+# against the system trust store. Each Cloud SQL instance has its own CA, so
+# trusting this one vouches for this instance and no other.
 
-# NOTES:
-# - The order of execution is important: database creation → data load → views → schema changes.
-# - If any script fails, sqlcmd will still attempt the next script. Consider adding "set -e" for strict failure handling.
+cat > /usr/local/share/ca-certificates/cloudsql-sqlserver.crt <<'EOC'
+${DBCACERT}
+EOC
+update-ca-certificates
 
-# ===========================
-# INSTALL ADMINER (WEB CLIENT)
-# ===========================
+# The certificate carries a name Google made up for this instance, not our
+# private DNS name, and no API returns it. So read it from the certificate
+# (SQL Server 2025 speaks plain TLS when asked for tds/8.0). A fake server
+# gains nothing: sqlcmd still checks the certificate against the CA above.
+DBCERTNAME=$(openssl s_client -connect "${DBENDPOINT}:1433" -alpn tds/8.0 \
+  </dev/null 2>/dev/null | openssl x509 -noout -ext subjectAltName \
+  | grep -o '[^:, ]*\.sql\.goog')
+echo "Certificate name: $DBCERTNAME"
 
-# Install Apache2 web server, PHP interpreter
+# ==============================================================================
+# DATABASE CREDENTIALS FOR SQLCMD
+# ==============================================================================
+# Root-only, so validate.sh can run sqlcmd over SSH without the password
+# ever leaving the VM. sqlcmd reads SQLCMDPASSWORD itself.
 
-sudo apt install apache2 php libapache2-mod-php -y
-sudo apt install unixodbc-dev gnupg2 -y
-sudo ACCEPT_EULA=Y apt install -y msodbcsql18 mssql-tools18
-sudo apt install -y php-dev php-pear php-xml
-sudo pecl install sqlsrv pdo_sqlsrv
+install -m 600 /dev/null /root/.sqlserver.env
+cat > /root/.sqlserver.env <<EOE
+DBENDPOINT=${DBENDPOINT}
+DBUSER=${DBUSER}
+DBCERTNAME=$DBCERTNAME
+SQLCMDPASSWORD=${DBPASSWORD}
+EOE
+set -a
+. /root/.sqlserver.env
+set +a
 
-# Enable the new drivers
-sudo bash -c 'echo "extension=sqlsrv.so" > /etc/php/$(php -r "echo PHP_MAJOR_VERSION.\".\".PHP_MINOR_VERSION;")/apache2/conf.d/20-sqlsrv.ini'
-sudo bash -c 'echo "extension=pdo_sqlsrv.so" > /etc/php/$(php -r "echo PHP_MAJOR_VERSION.\".\".PHP_MINOR_VERSION;")/apache2/conf.d/20-pdo_sqlsrv.ini'
+# ==============================================================================
+# LOAD PAGILA
+# ==============================================================================
+# The scripts must run in this order: database, tables, data, schema.
+# A failed script is logged and the next one still runs; validate.sh
+# checks the row counts afterwards.
+#
+# -N encrypts and verifies. -F gives the name the certificate must carry.
 
-# Deploy our version of adminer modified to work with Azure
+rm -rf /tmp/pagila
+git clone https://github.com/mamonaco1973/pagila-sqlserver.git /tmp/pagila
+cd /tmp/pagila
+"$SQLCMD" -S "$DBENDPOINT" -U "$DBUSER" -N -F "$DBCERTNAME" \
+  -i 1.pagila-create-db.sql \
+  > /tmp/1.pagila-create-db.sql.log 2>&1 || echo "WARN: 1.pagila-create-db.sql"
+for f in 2.pagila-tables.sql 3.pagila-data.sql 4.pagila-schema.sql; do
+  "$SQLCMD" -S "$DBENDPOINT" -U "$DBUSER" -N -F "$DBCERTNAME" -d pagila \
+    -i "$f" > "/tmp/$f.log" 2>&1 || echo "WARN: $f"
+done
+cd /
 
-cd /var/www/html
-sudo git clone https://github.com/mamonaco1973/azure-adminer.git adminer-full
-sudo ln -sfn /var/www/html/adminer-full/adminer /var/www/html/adminer
+# ==============================================================================
+# APACHE, PHP AND THE SQL SERVER PHP DRIVERS
+# ==============================================================================
+# Ubuntu does not package sqlsrv/pdo_sqlsrv, so PECL builds them from
+# C++ source: that is what g++ and make are for.
 
-# ===========================
-# REPLACE DEFAULT APACHE INDEX PAGE
-# ===========================
-# The default index.html is replaced with a redirect page to /adminer for convenience.
-# This ensures that visiting http://<server-ip>/ will automatically load Adminer.
+apt-get install -y apache2 php libapache2-mod-php php-dev php-pear php-xml \
+  g++ make git
+printf '\n' | pecl install sqlsrv-5.13.3
+printf '\n' | pecl install pdo_sqlsrv-5.13.3
 
-sudo tee /var/www/html/index.html > /dev/null <<EOF
+PHPV=$(php -r 'echo PHP_MAJOR_VERSION.".".PHP_MINOR_VERSION;')
+for sapi in apache2 cli; do
+  echo "extension=sqlsrv.so" > "/etc/php/$PHPV/$sapi/conf.d/20-sqlsrv.ini"
+  echo "extension=pdo_sqlsrv.so" > "/etc/php/$PHPV/$sapi/conf.d/30-pdo_sqlsrv.ini"
+done
+
+# Apache on 26.04 runs with MemoryDenyWriteExecute=yes; PCRE's JIT
+# cannot get executable memory under it and warns on every request.
+echo "pcre.jit=0" > "/etc/php/$PHPV/apache2/conf.d/99-pcre-jit.ini"
+
+# ==============================================================================
+# ADMINER (FORK, PINNED)
+# ==============================================================================
+# The fork trusts the server certificate so it works with any SQL Server
+# endpoint without CA setup; sqlcmd above still does the verified check.
+
+git clone https://github.com/mamonaco1973/azure-adminer.git \
+  /var/www/html/adminer-full
+git -C /var/www/html/adminer-full checkout -q "$ADMINER_SHA"
+ln -sfn /var/www/html/adminer-full/adminer /var/www/html/adminer
+
+# Visiting the bare address lands on Adminer.
+cat > /var/www/html/index.html <<'EOF'
 <!DOCTYPE html>
 <html>
   <head>
-    <!-- Meta refresh triggers an instant redirect to ./adminer -->
     <meta http-equiv="refresh" content="0; url=./adminer" />
-    <script>
-      // JavaScript fallback redirect in case meta refresh fails
-      window.location.href = "./adminer";
-    </script>
     <title>Redirecting...</title>
   </head>
-  <body>
-    <!-- Visible link for users in case automatic redirect does not work -->
-    If you are not redirected automatically, <a href="./adminer">click here</a>.
-  </body>
+  <body>If you are not redirected, <a href="./adminer">click here</a>.</body>
 </html>
 EOF
 
-# Start Apache to apply changes and ensure Adminer is accessible immediately.
+systemctl enable apache2
 systemctl restart apache2
 
-# Enable Apache service to start automatically on system boot.
-systemctl enable apache2
+touch "$DONE"
+echo "startup complete"

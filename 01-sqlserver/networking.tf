@@ -1,51 +1,25 @@
-# ================================================================================
-# FILE: networking.tf
-# ================================================================================
-# PURPOSE:
-#   Creates the network foundation for the SQL Server deployment:
-#     - Custom VPC and subnet
-#     - Firewall rules for Adminer (HTTP) and administration (SSH)
-#     - Private Service Access IP allocation and Service Networking connection
-#
-# NOTES:
-#   - auto_create_subnetworks is disabled to enforce explicit IP planning
-#   - HTTP is intentionally open in this lab build; restrict in production
-#   - Private Service Access is required for private IP Cloud SQL connectivity
-# ================================================================================
-
-# ================================================================================
-# VPC: CUSTOM NETWORK
-# ================================================================================
-# - Defines an isolated VPC for all SQL Server resources
-# - Disables automatic subnet creation to enforce custom IP planning
-# ================================================================================
+# ==============================================================================
+# networking.tf - VPC, firewall and the private link to Cloud SQL
+# ==============================================================================
 
 resource "google_compute_network" "sqlserver_vpc" {
   name                    = "sqlserver-vpc"
   auto_create_subnetworks = false
 }
 
-# ================================================================================
-# SUBNET: SQL SERVER SUBNET
-# ================================================================================
-# - Defines the CIDR range for workloads in the SQL Server VPC
-# - Region must align with VM placement and regional services
-# ================================================================================
-
 resource "google_compute_subnetwork" "sqlserver_subnet" {
   name          = "sqlserver-subnet"
   ip_cidr_range = "10.0.0.0/24"
-  region        = "us-central1"
+  region        = local.region
   network       = google_compute_network.sqlserver_vpc.id
 }
 
-# ================================================================================
-# FIREWALL: ALLOW HTTP (PORT 80)
-# ================================================================================
-# - Enables browser access to Adminer (or other web UIs) on port 80
-# - Currently open to the internet; tighten source_ranges in production
-# ================================================================================
+# ==============================================================================
+# FIREWALL
+# ==============================================================================
 
+# Open to the internet so the lab works from any browser. Narrow
+# source_ranges to your own address for anything more than a lab.
 resource "google_compute_firewall" "allow_http" {
   name    = "sqlserver-allow-http"
   network = google_compute_network.sqlserver_vpc.id
@@ -59,13 +33,8 @@ resource "google_compute_firewall" "allow_http" {
   target_tags   = ["sqlserver-allow-http"]
 }
 
-# ================================================================================
-# FIREWALL: ALLOW SSH (PORT 22)
-# ================================================================================
-# - Enables administrative SSH access to select VMs
-# - Scoped using target tags; restrict source_ranges for production use
-# ================================================================================
-
+# Google's IAP range only: SSH needs a Google sign-in, not just a key, and
+# port 22 is closed to the internet.
 resource "google_compute_firewall" "allow_ssh" {
   name    = "sqlserver-allow-ssh"
   network = google_compute_network.sqlserver_vpc.id
@@ -75,16 +44,15 @@ resource "google_compute_firewall" "allow_ssh" {
     ports    = ["22"]
   }
 
-  source_ranges = ["0.0.0.0/0"]
+  source_ranges = ["35.235.240.0/20"]
   target_tags   = ["sqlserver-allow-ssh"]
 }
 
-# ================================================================================
-# PRIVATE SERVICE ACCESS: RESERVED IP RANGE
-# ================================================================================
-# - Allocates an internal CIDR for Google managed services via VPC peering
-# - Required for private IP Cloud SQL connectivity
-# ================================================================================
+# ==============================================================================
+# PRIVATE SERVICE ACCESS
+# ==============================================================================
+# Cloud SQL runs in a Google-owned network. Peering gives it an address
+# from this reserved range, which is how it works with no public IP.
 
 resource "google_compute_global_address" "private_ip_alloc" {
   name          = "sqlserver-private-ip-alloc"
@@ -94,18 +62,10 @@ resource "google_compute_global_address" "private_ip_alloc" {
   network       = google_compute_network.sqlserver_vpc.id
 }
 
-# ================================================================================
-# PRIVATE SERVICE ACCESS: SERVICE NETWORKING CONNECTION
-# ================================================================================
-# - Establishes the peering connection to servicenetworking.googleapis.com
-# - Uses the reserved IP range allocated above
-# - Uses google-beta provider due to known provider behavior/workarounds
-# ================================================================================
-
 resource "google_service_networking_connection" "private_vpc_connection" {
+  provider = google-beta
+
   network                 = google_compute_network.sqlserver_vpc.id
   service                 = "servicenetworking.googleapis.com"
   reserved_peering_ranges = [google_compute_global_address.private_ip_alloc.name]
-
-  provider = google-beta
 }

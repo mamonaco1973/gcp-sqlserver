@@ -116,11 +116,11 @@ NODES.update({
     "secrets":  (COL[2], ROW[0], "store", "key", "Secret Manager",
                  "sqlserver-credentials"),
     "vm":       (COL[1], ROW[1], "amber", "monitor", "adminer-vm",
-                 "Ubuntu 24.04, e2-small, public IP"),
+                 "Ubuntu 26.04, e2-small, public IP"),
     "dns":      (COL[0], ROW[2], "navy", "network", "Cloud DNS private zone",
                  "sqlserver.internal.sqlserver-zone.local"),
     "srv":      (COL[1], ROW[2], "purple", "database", "Cloud SQL for SQL Server",
-                 "2022 Express, 1 vCPU / 3.75 GB, private IP"),
+                 "2025 Standard, 2 vCPU / 7.5 GB, private IP"),
 })
 
 dl, cli, sec = _r("dl"), _r("client"), _r("secrets")
@@ -138,10 +138,16 @@ EDGES = {
     "e_dns":    (f"M{dns[4]},{dns[1]} V{vm[5] + SPLIT} H{vm[0] - 5}", "navy",
                  "resolves", gutter_x(0), vm[5] + SPLIT + 24, "middle"),
     "e_sql":    (f"M{vm[4]},{vm[3]} V{srv[1] - 5}", "purple",
-                 "TDS :1433", vm[4] + 14, gutter_y(1) + 6, "start"),
+                 "TLS :1433, over VPC peering", vm[4] + 14, gutter_y(1) + 6, "start"),
 }
 
-ALT = ("A browser reaches adminer-vm, an Ubuntu 24.04 VM with a public IP, over HTTP. At boot the VM clones the Adminer fork and the Pagila scripts from GitHub, loads Pagila into Cloud SQL for SQL Server and serves Adminer, which connects on port 1433. The instance has no public IP: it is reached over VPC peering on a private address, and a private Cloud DNS zone gives that address a name. The password is in Secret Manager.")
+ALT = ("A browser reaches adminer-vm, an Ubuntu 26.04 VM with a public IP, "
+       "over HTTP. At boot the VM clones the Adminer fork and the Pagila "
+       "scripts from GitHub, loads Pagila into Cloud SQL for SQL Server 2025 "
+       "and serves Adminer, which connects on port 1433 over TLS. The "
+       "instance has no public IP: it is reached over VPC peering on a "
+       "private address, and a private Cloud DNS zone gives that address a "
+       "name. The password is in Secret Manager.")
 
 # ------------------------------------------------------------------------------
 # Rendering

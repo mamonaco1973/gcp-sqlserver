@@ -1,50 +1,44 @@
 #!/bin/bash
-# ================================================================================
-# FILE: destroy.sh
-# ================================================================================
-# PURPOSE:
-#   Tears down the SQL Server environment in a controlled order.
-#   Performs an explicit Cloud SQL instance deletion followed by a full
-#   Terraform destroy of all remaining infrastructure.
+# ==============================================================================
+# destroy.sh - tear the lab down, then ask Google what is left. Safe to rerun.
 #
-# NOTES:
-#   - Script exits immediately on any error (fast-fail behavior)
-#   - Must be executed from the project root directory
-#   - Destruction is irreversible; data will be permanently lost
-# ================================================================================
+# The database and its backups go for good: there is no final backup.
+# ==============================================================================
 
-# Enable strict shell behavior:
-#   -e  Exit immediately if a command fails
-#   -u  Treat unset variables as an error
-#   -o pipefail  Fail a pipeline if any command fails
 set -euo pipefail
 
-# ================================================================================
-# VALIDATE ENVIRONMENT
-# ================================================================================
-# - Ensures required tooling, credentials, and configuration are present
-# - check_env.sh must return non-zero on failure
-# ================================================================================
+cd "$(dirname "$0")"
 
-./check_env.sh
+if [ ! -f credentials.json ]; then
+  echo "ERROR: credentials.json is missing: put a service account key here." >&2
+  exit 1
+fi
+gcloud auth activate-service-account --key-file=credentials.json \
+  >/dev/null 2>&1
 
-# ================================================================================
-# DESTROY CLOUD SQL INSTANCE
-# ================================================================================
-# - Explicitly deletes the Cloud SQL SQL Server instance
-# - Avoids dependency and ordering issues during Terraform destroy
-# ================================================================================
+# ==============================================================================
+# TERRAFORM DESTROY
+# ==============================================================================
 
-gcloud sql instances delete sqlserver-instance --quiet
+state=01-sqlserver/terraform.tfstate
+if [ -f "${state}" ] && [ "$(jq '.resources | length' "${state}")" != "0" ]
+then
+  echo "NOTE: Destroying the SQL Server lab."
+  terraform -chdir=01-sqlserver init -input=false >/dev/null
+  terraform -chdir=01-sqlserver destroy -auto-approve -input=false
+else
+  echo "NOTE: The Terraform state is empty; skipping."
+fi
 
-# ================================================================================
-# DESTROY TERRAFORM INFRASTRUCTURE
-# ================================================================================
-# - Initializes Terraform to ensure providers and state are available
-# - Destroys all remaining resources defined in the module
-# ================================================================================
+# ==============================================================================
+# LEFTOVER CHECK
+# ==============================================================================
 
-cd 01-sqlserver
-terraform init
-terraform destroy -auto-approve
-cd ..
+echo "NOTE: Checking for leftovers."
+found=$(./leftovers.sh)
+if [ -n "${found}" ]; then
+  echo "ERROR: Leftovers found:" >&2
+  echo "${found}" >&2
+  exit 1
+fi
+echo "NOTE: Nothing left in Google Cloud. Teardown complete."
