@@ -64,7 +64,8 @@ Regenerate with `python3 make_diagram.py`.
 
 ### Build order and time
 
-A full `./apply.sh` takes about **15 minutes**:
+A full `./apply.sh` takes about **15 to 20 minutes**. The VM's first boot varies
+most; this is a 15-minute run:
 
 | Step | Finishes after | Time |
 |---|---|---|
